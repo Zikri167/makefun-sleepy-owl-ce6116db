@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Sleepy owl barista latte-art illustration.
+"""Sleepy owl barista pouring a hilariously crooked latte heart.
 
-Pure Python 3 standard library, deterministic, offline.
-Renders a 1024x1024 PNG. Default: variant A to /output/entry.png.
-Optional local use:  python3 main.py [A|B|C|D] [output-path]
+Pure-stdlib deterministic renderer. Draws at 2x and box-downsamples to
+1024x1024 for clean anti-aliased edges. No external assets or APIs.
+
+Usage:
+    python3 main.py              -> writes /output/entry.png (variant D)
+    python3 main.py OUT [VAR]    -> writes OUT using variant A/B/C/D/E
 """
 import math
 import os
@@ -11,77 +14,66 @@ import struct
 import sys
 import zlib
 
-SS = 2                      # supersampling factor for clean edges
-W = H = 1024
-SW, SH = W * SS, H * SS
+SS = 2                 # supersampling factor
+W = H = 1024 * SS      # internal canvas
 
-# palette
-INK = (74, 44, 28)
-BROWN = (150, 94, 56)
-BROWN_D = (116, 68, 40)
-BROWN_L = (186, 130, 84)
-CREAM = (255, 243, 214)
-BELLY = (252, 231, 196)
-TEAL = (66, 150, 144)
-TEAL_D = (42, 110, 108)
-TEAL_L = (128, 196, 186)
-COFFEE = (96, 56, 32)
-COFFEE_L = (128, 80, 46)
-FOAM = (255, 250, 236)
-ORANGE = (240, 140, 52)
-PINK = (246, 172, 150)
-METAL = (196, 206, 214)
-METAL_D = (140, 154, 166)
-WOOD = (198, 140, 90)
-WOOD_D = (164, 108, 64)
+# ---------- palette ----------
+CREAM_BG_TOP = (250, 231, 199)
+CREAM_BG_BOT = (243, 205, 163)
+WINDOW_GLASS = (255, 243, 205)
+SUN = (250, 190, 84)
+HILL = (168, 196, 152)
+TEAL = (24, 128, 134)
+TEAL_DARK = (16, 96, 104)
+TEAL_LIGHT = (52, 158, 160)
+TABLE = (183, 124, 78)
+TABLE_DARK = (152, 96, 58)
+OWL = (146, 92, 58)
+OWL_DARK = (112, 66, 40)
+OWL_DEEP = (88, 50, 30)
+FACE = (255, 240, 214)
+BELLY = (252, 232, 196)
+BEAK = (242, 140, 44)
+BLUSH = (246, 158, 138)
+COFFEE = (94, 52, 30)
+COFFEE_DARK = (70, 36, 20)
+FOAM = (255, 248, 230)
+FOAM_SHADE = (243, 222, 186)
+PITCHER = (178, 198, 210)
+PITCHER_DARK = (132, 156, 172)
+INK = (62, 36, 24)
 WHITE = (255, 255, 255)
-BLACK = (46, 30, 22)
 
 
 class Canvas:
     def __init__(self):
-        self.px = bytearray(SW * SH * 3)
-        self._cache = {}
+        self.px = bytearray(W * H * 3)
 
-    def _bytes(self, color):
-        b = self._cache.get(color)
-        if b is None:
-            b = bytes(color)
-            self._cache[color] = b
-        return b
-
-    def span(self, y, x0, x1, color):
-        if y < 0 or y >= SH:
+    def set_row_span(self, y, x0, x1, color, alpha=1.0):
+        if y < 0 or y >= H:
             return
-        x0 = max(0, x0)
-        x1 = min(SW - 1, x1)
+        x0 = max(0, int(x0))
+        x1 = min(W - 1, int(x1))
         if x1 < x0:
             return
-        start = (y * SW + x0) * 3
-        self.px[start:start + (x1 - x0 + 1) * 3] = self._bytes(color) * (x1 - x0 + 1)
+        r, g, b = color
+        base = y * W * 3
+        if alpha >= 1.0:
+            seg = bytes((r, g, b)) * (x1 - x0 + 1)
+            self.px[base + x0 * 3: base + (x1 + 1) * 3] = seg
+        else:
+            ia = 1.0 - alpha
+            for x in range(x0, x1 + 1):
+                i = base + x * 3
+                self.px[i] = int(self.px[i] * ia + r * alpha)
+                self.px[i + 1] = int(self.px[i + 1] * ia + g * alpha)
+                self.px[i + 2] = int(self.px[i + 2] * ia + b * alpha)
 
-    def rect(self, x0, y0, x1, y1, color):
-        for y in range(int(y0 * SS), int(y1 * SS) + 1):
-            self.span(y, int(x0 * SS), int(x1 * SS), color)
-
-    def ellipse(self, cx, cy, rx, ry, color):
-        cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
-        y0, y1 = int(cy - ry), int(cy + ry)
-        for y in range(y0, y1 + 1):
-            t = (y - cy) / ry
-            if abs(t) > 1:
-                continue
-            dx = rx * math.sqrt(1 - t * t)
-            self.span(y, int(cx - dx), int(cx + dx), color)
-
-    def ellipse_o(self, cx, cy, rx, ry, color, ow=6, oc=INK):
-        self.ellipse(cx, cy, rx + ow, ry + ow, oc)
-        self.ellipse(cx, cy, rx, ry, color)
-
-    def polygon(self, pts, color):
-        pts = [(x * SS, y * SS) for x, y in pts]
+    def fill_poly(self, pts, color, alpha=1.0):
+        """Scanline polygon fill. pts in internal (supersampled) coords."""
         ys = [p[1] for p in pts]
-        y0, y1 = int(min(ys)), int(max(ys))
+        y0 = max(0, int(math.floor(min(ys))))
+        y1 = min(H - 1, int(math.ceil(max(ys))))
         n = len(pts)
         for y in range(y0, y1 + 1):
             yc = y + 0.5
@@ -90,406 +82,588 @@ class Canvas:
                 x1, yy1 = pts[i]
                 x2, yy2 = pts[(i + 1) % n]
                 if (yy1 <= yc < yy2) or (yy2 <= yc < yy1):
-                    nodes.append(x1 + (yc - yy1) / (yy2 - yy1) * (x2 - x1))
+                    t = (yc - yy1) / (yy2 - yy1)
+                    nodes.append(x1 + t * (x2 - x1))
             nodes.sort()
             for i in range(0, len(nodes) - 1, 2):
-                self.span(y, int(nodes[i]), int(nodes[i + 1]), color)
+                self.set_row_span(y, nodes[i], nodes[i + 1], color, alpha)
 
-    def thick_line(self, pts, width, color, taper=False):
-        r0 = width / 2.0
-        total = 0.0
-        segs = []
-        for i in range(len(pts) - 1):
-            d = math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
-            segs.append(d)
-            total += d
-        done = 0.0
-        for i, d in enumerate(segs):
-            steps = max(1, int(d / max(2.0, r0 * 0.7)))
-            for k in range(steps + 1):
-                t = k / steps
-                x = pts[i][0] + (pts[i + 1][0] - pts[i][0]) * t
-                y = pts[i][1] + (pts[i + 1][1] - pts[i][1]) * t
-                frac = (done + d * t) / total if total else 0
-                r = r0 * (1 - 0.55 * frac) if taper else r0
-                self.ellipse(x, y, max(1.2, r), max(1.2, r), color)
-            done += d
+    def ellipse(self, cx, cy, rx, ry, color, alpha=1.0):
+        y0 = max(0, int(cy - ry))
+        y1 = min(H - 1, int(cy + ry))
+        for y in range(y0, y1 + 1):
+            t = (y + 0.5 - cy) / ry
+            if abs(t) >= 1.0:
+                continue
+            dx = rx * math.sqrt(1.0 - t * t)
+            self.set_row_span(y, cx - dx, cx + dx, color, alpha)
 
-    def polygon_o(self, pts, color, ow=6, oc=INK):
-        self.polygon(pts, color)
-        self.thick_line(list(pts) + [pts[0]], ow * 2, oc)
-        # refill slightly shrunk is skipped: outline sits centred on edge
+    def disc(self, cx, cy, r, color, alpha=1.0):
+        self.ellipse(cx, cy, r, r, color, alpha)
 
-    def downsample(self):
-        out = bytearray(W * H * 3)
-        src = self.px
-        stride = SW * 3
-        for y in range(H):
-            r0 = (2 * y) * stride
-            r1 = r0 + stride
-            base = y * W * 3
-            for x in range(W):
-                i = x * 6
-                o = base + x * 3
-                out[o] = (src[r0 + i] + src[r0 + i + 3] + src[r1 + i] + src[r1 + i + 3]) >> 2
-                out[o + 1] = (src[r0 + i + 1] + src[r0 + i + 4] + src[r1 + i + 1] + src[r1 + i + 4]) >> 2
-                out[o + 2] = (src[r0 + i + 2] + src[r0 + i + 5] + src[r1 + i + 2] + src[r1 + i + 5]) >> 2
-        return out
+    def stroke_path(self, pts, width, color, alpha=1.0, closed=False):
+        """Thick polyline with round joints (stamped discs)."""
+        r = width / 2.0
+        seq = list(pts) + ([pts[0]] if closed else [])
+        for i in range(len(seq) - 1):
+            x1, y1 = seq[i]
+            x2, y2 = seq[i + 1]
+            dist = math.hypot(x2 - x1, y2 - y1)
+            steps = max(1, int(dist / max(2.0, r * 0.45)))
+            for s in range(steps + 1):
+                t = s / steps
+                self.disc(x1 + t * (x2 - x1), y1 + t * (y2 - y1), r, color, alpha)
 
 
-def bez(p0, p1, p2, p3, n=24):
-    pts = []
+def P(x, y):
+    return (x * SS, y * SS)
+
+
+def PTS(seq):
+    return [P(x, y) for x, y in seq]
+
+
+def bez(p0, p1, p2, p3, n=28):
+    out = []
     for i in range(n + 1):
         t = i / n
-        u = 1 - t
-        x = u**3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t**3 * p3[0]
-        y = u**3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t**3 * p3[1]
-        pts.append((x, y))
-    return pts
+        mt = 1.0 - t
+        x = (mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0]
+             + 3 * mt * t * t * p2[0] + t ** 3 * p3[0])
+        y = (mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1]
+             + 3 * mt * t * t * p2[1] + t ** 3 * p3[1])
+        out.append((x, y))
+    return out
 
 
-def arc_pts(cx, cy, rx, ry, a0, a1, n=28):
+def arc(cx, cy, rx, ry, a0, a1, n=40):
     return [(cx + rx * math.cos(a0 + (a1 - a0) * i / n),
              cy + ry * math.sin(a0 + (a1 - a0) * i / n)) for i in range(n + 1)]
 
 
-def lerp(c1, c2, t):
-    return tuple(int(c1[i] + (c2[i] - c1[i]) * t) for i in range(3))
+def shape(cv, pts1024, fill, outline=INK, ow=7.0, alpha=1.0):
+    """Filled shape with a consistent dark outline (coords in 1024 space)."""
+    pts = PTS(pts1024)
+    if outline is not None:
+        cv.stroke_path(pts, ow * SS, outline, alpha, closed=True)
+    cv.fill_poly(pts, fill, alpha)
+
+
+def line(cv, pts1024, width, color, alpha=1.0, closed=False):
+    cv.stroke_path(PTS(pts1024), width * SS, color, alpha, closed)
+
+
+def ell(cv, cx, cy, rx, ry, fill, outline=None, ow=7.0, alpha=1.0):
+    if outline is not None:
+        cv.ellipse(cx * SS, cy * SS, (rx + ow / 2) * SS, (ry + ow / 2) * SS,
+                   outline, alpha)
+    cv.ellipse(cx * SS, cy * SS, rx * SS, ry * SS, fill, alpha)
 
 
 # ---------------------------------------------------------------- scene parts
 
 def background(cv):
-    top, bot = (253, 233, 199), (249, 203, 156)
-    for y in range(SH):
-        cv.span(y, 0, SW - 1, lerp(top, bot, y / SH))
-    # arched morning window, upper centre-right
-    wx0, wx1, wy0, wy1 = 452, 884, 64, 452
-    arch = arc_pts((wx0 + wx1) / 2, wy0 + 150, (wx1 - wx0) / 2, 150, math.pi, 2 * math.pi)
-    frame = [(wx0, wy1)] + arch + [(wx1, wy1)]
-    cv.polygon_o(frame, (255, 241, 196), ow=9, oc=TEAL_D)
-    # sun + hills inside
-    cv.ellipse_o(742, 212, 62, 62, (255, 196, 84), ow=5, oc=(226, 146, 52))
-    cv.polygon([(wx0 + 14, wy1 - 8), (wx0 + 14, 372), (560, 322), (668, 386),
-                (wx1 - 14, 340), (wx1 - 14, wy1 - 8)], (168, 196, 150))
-    cv.thick_line(frame + [frame[0]], 15, TEAL_D)
-    cv.thick_line([((wx0 + wx1) / 2, wy0 + 6), ((wx0 + wx1) / 2, wy1)], 10, TEAL_D)
-    cv.thick_line([(wx0 + 6, 300), (wx1 - 6, 300)], 10, TEAL_D)
+    for y in range(H):
+        t = y / H
+        col = tuple(int(CREAM_BG_TOP[i] + (CREAM_BG_BOT[i] - CREAM_BG_TOP[i]) * t)
+                    for i in range(3))
+        cv.set_row_span(y, 0, W - 1, col)
+    # soft morning light blobs
+    ell(cv, 180, 150, 300, 190, (255, 240, 210), alpha=0.35)
+    ell(cv, 880, 620, 280, 240, (255, 238, 205), alpha=0.25)
+    # arched window, upper right
+    wx, wy, ww, wh = 648, 78, 300, 372
+    arch = arc(wx + ww / 2, wy + ww / 2, ww / 2, ww / 2, math.pi, 2 * math.pi)
+    win = arch + [(wx + ww, wy + wh), (wx, wy + wh)]
+    shape(cv, win, WINDOW_GLASS, outline=TEAL_DARK, ow=13)
+    # hills + sun inside (clipped roughly by drawing before frame bars)
+    hill = [(wx + 8, wy + wh - 6), (wx + 8, wy + 268), (wx + 110, wy + 208),
+            (wx + 205, wy + 262), (wx + ww - 8, wy + 228), (wx + ww - 8, wy + wh - 6)]
+    shape(cv, hill, HILL, outline=None)
+    ell(cv, wx + 208, wy + 128, 52, 52, SUN, outline=(232, 158, 52), ow=5)
+    ell(cv, wx + 208, wy + 128, 74, 74, SUN, alpha=0.18)
+    # window bars
+    line(cv, [(wx + ww / 2, wy + 6), (wx + ww / 2, wy + wh)], 11, TEAL_DARK)
+    line(cv, [(wx + 4, wy + 196), (wx + ww - 4, wy + 196)], 11, TEAL_DARK)
     # sill
-    cv.rect(wx0 - 18, wy1, wx1 + 18, wy1 + 22, WOOD_D)
-    cv.rect(wx0 - 18, wy1, wx1 + 18, wy1 + 7, WOOD)
-    # tiny plant on the table, far left (clear of the pitcher)
-    cv.polygon_o([(58, 812), (66, 764), (112, 764), (120, 812)], (206, 110, 74), ow=4)
-    for dx, dy in [(-18, -38), (0, -56), (20, -36)]:
-        cv.ellipse_o(89 + dx, 764 + dy, 15, 25, (96, 160, 104), ow=3, oc=(64, 118, 76))
-    # wall dots / light specks
-    for x, y, r in [(120, 150, 9), (210, 96, 6), (352, 170, 7), (940, 130, 8), (90, 320, 6)]:
-        cv.ellipse(x, y, r, r, (255, 248, 224))
-    # table
-    cv.polygon([(0, 806), (1024, 772), (1024, 1024), (0, 1024)], WOOD)
-    cv.thick_line([(0, 806), (1024, 772)], 9, INK)
-    for i, yy in enumerate([872, 938]):
-        cv.thick_line([(0, yy + 14), (1024, yy - 20)], 5, WOOD_D)
-    cv.rect(0, 986, 1024, 1024, WOOD_D)
+    shape(cv, [(wx - 16, wy + wh), (wx + ww + 16, wy + wh),
+               (wx + ww + 8, wy + wh + 22), (wx - 8, wy + wh + 22)],
+          TABLE, outline=INK, ow=6)
+    # tiny shelf with cups, upper left
+    line(cv, [(52, 128), (238, 128)], 12, TABLE_DARK)
+    for i, col in enumerate([(206, 96, 78), TEAL, (240, 178, 80)]):
+        cx = 92 + i * 58
+        shape(cv, [(cx - 20, 88), (cx + 20, 88), (cx + 15, 124), (cx - 15, 124)],
+              col, outline=INK, ow=5)
+        ell(cv, cx, 88, 20, 6, COFFEE_DARK)
+    # hanging plant
+    line(cv, [(286, 0), (286, 66)], 5, OWL_DEEP)
+    shape(cv, [(252, 66), (320, 66), (306, 102), (266, 102)], (198, 110, 76),
+          outline=INK, ow=5)
+    for dx, dy, r in [(-26, 96, 20), (0, 108, 23), (26, 96, 20), (-12, 124, 17),
+                      (14, 126, 17)]:
+        ell(cv, 286 + dx, dy, r, r, (116, 172, 106), outline=(84, 138, 78), ow=4)
+    # sparkle dots
+    for x, y, r in [(120, 250, 7), (420, 130, 6), (540, 240, 5), (90, 430, 6),
+                    (960, 540, 6)]:
+        ell(cv, x, y, r, r, WHITE, alpha=0.75)
+    # table (top edge meets the owl's feet)
+    shape(cv, [(-10, 796), (1034, 796), (1034, 1034), (-10, 1034)],
+          TABLE, outline=None)
+    line(cv, [(-10, 796), (1034, 796)], 8, INK)
+    line(cv, [(-10, 884), (1034, 870)], 4, TABLE_DARK, alpha=0.7)
+    line(cv, [(-10, 956), (1034, 946)], 4, TABLE_DARK, alpha=0.55)
 
 
-def crooked_heart(cx, cy, w, h, bend=1.0, tilt=0.05):
-    """Lopsided foam heart that still shouts 'heart' at a glance.
+def messy_heart_points():
+    """Much messier heart, still unmistakably a heart: one huge swollen
+    lobe, one runt lobe sagging far to the side and down, a deep V notch,
+    and the tip bent sideways like a banana so it flops over the rim."""
+    segs = []
+    notch = (4, 4)                        # deep V, far below the big lobe
+    # huge swollen left lobe, bulging wide (not so tall it hides
+    # behind the pitcher)
+    segs += bez(notch, (-48, -110), (-158, -124), (-182, -38))
+    segs += bez((-182, -38), (-192, 38), (-122, 96), (-50, 108))
+    # banana tip: sweeps far right, ending in a clear sideways point
+    segs += bez((-50, 108), (20, 126), (104, 118), (162, 70))
+    # underside of the tip curling back in to a pinched waist
+    segs += bez((162, 70), (132, 48), (114, 24), (108, 2))
+    # runt right lobe: a small round bump, low and drooping sideways,
+    # clearly separated from the waist below it
+    segs += bez((108, 2), (148, -8), (152, -52), (110, -68))
+    segs += bez((110, -68), (72, -78), (30, -42), notch)
+    return segs
 
-    The trick is the negative space: the top notch is a deep, sharp V cut
-    well down between the lobes, so dark coffee shows through the wedge and
-    splits the silhouette in two. The left lobe is fat and swollen high;
-    the right lobe is a small deflated bump drooping far lower. From there
-    the body narrows steadily and the bottom point kicks sideways, well
-    off-centre from the notch -- that offset is the crooked joke. A slight
-    overall tilt lifts the fat lobe and drops the sad one even further.
-    """
-    tip_x = 0.18 + 0.06 * bend
-    notch = (0.06, -0.11)
-    segs = [
-        # out of the deep notch, steeply up and over the swollen left lobe
-        (notch, (-0.06, -0.48), (-0.40, -0.58), (-0.51, -0.28)),
-        # down the bulging left flank, starting to taper
-        ((-0.51, -0.28), (-0.55, -0.02), (-0.45, 0.17), (-0.26, 0.31)),
-        # narrowing sweep into the sideways-bent point
-        ((-0.26, 0.31), (-0.08, 0.45), (tip_x - 0.12, 0.50), (tip_x, 0.60)),
-        # back up the right side, sagging inward, much narrower
-        ((tip_x, 0.60), (tip_x + 0.13, 0.42), (0.39, 0.24), (0.37, 0.01)),
-        # the small right lobe: a low, droopy bump, nowhere near the left
-        ((0.37, 0.01), (0.36, -0.15), (0.33, -0.27), (0.25, -0.27)),
-        # plunge back down into the notch, closing the sharp V
-        ((0.25, -0.27), (0.15, -0.26), (0.08, -0.20), notch),
-    ]
-    pts = []
-    for p0, p1, p2, p3 in segs:
-        for x, y in bez(p0, p1, p2, p3, n=20):
-            px, py = x * w, y * h
-            rx = px * math.cos(tilt) - py * math.sin(tilt)
-            ry = px * math.sin(tilt) + py * math.cos(tilt)
-            pts.append((cx + rx, cy + ry))
+
+def crooked_heart_points(flip=1, messy=False):
+    """Heart outline in local coords (y down). Deliberately lopsided:
+    one lobe swollen, the other small and drooping, tip bent sideways."""
+    if messy:
+        segs = messy_heart_points()
+        if flip < 0:
+            segs = [(-x, y) for x, y in segs]
+        return segs
+    segs = []
+    notch = (0, -26)
+    # swollen left lobe
+    segs += bez(notch, (-52, -112), (-150, -116), (-160, -34))
+    segs += bez((-160, -34), (-166, 30), (-108, 88), (-40, 124))
+    # bent tip sweeping to the right like a banana
+    segs += bez((-40, 124), (4, 148), (50, 160), (88, 150))
+    # right flank rising steeply (tip points sideways, not down)
+    segs += bez((88, 150), (120, 102), (130, 48), (124, -2))
+    # small droopy right lobe: round and readable, but clearly the runt
+    segs += bez((124, -2), (122, -52), (92, -80), (54, -70))
+    # sharp V notch so "heart" registers in one glance
+    segs += bez((54, -70), (30, -62), (12, -46), notch)
+    if flip < 0:
+        segs = [(-x, y) for x, y in segs]
+    return segs
+
+
+def place(pts, cx, cy, scale, tilt_deg):
+    a = math.radians(tilt_deg)
+    ca, sa = math.cos(a), math.sin(a)
+    return [(cx + (x * ca - y * sa) * scale, cy + (x * sa + y * ca) * scale)
+            for x, y in pts]
+
+
+def draw_heart(cv, cx, cy, scale, tilt, flip=1, messy=False):
+    local = crooked_heart_points(flip, messy=messy)
+    pts = place(local, cx, cy, scale, tilt)
+    # warm tan rim so the foam pops off the dark coffee
+    line(cv, pts, 13, (196, 138, 84), closed=True)
+    shape(cv, pts, FOAM, outline=None)
+    if messy:
+        # two small foam lumps fused into the swollen lobe's edge, so it
+        # looks poured by a sleepy owl -- kept tight to the outline so
+        # they never read as detached bubbles
+        for lx, ly, r in [(-176, -52, 16), (-150, 52, 14)]:
+            bx, by = place([(flip * lx, ly)], cx, cy, scale, tilt)[0]
+            ell(cv, bx, by, r * scale, r * 0.82 * scale, FOAM)
+    # inner echo line, smaller and offset, sells the foam-art feel
+    inner = place(local, cx - 4 * flip, cy + 2, scale * 0.78, tilt)
+    line(cv, inner, 5, FOAM_SHADE, alpha=0.9, closed=True)
+    # glossy highlight on the swollen lobe
+    hx = cx - 92 * scale * flip
+    hy = cy - 52 * scale
+    ell(cv, hx, hy, 34 * scale, 18 * scale, WHITE, alpha=0.55)
     return pts
 
 
-def mug(cv, cx, rim_y, s, bend, drip=1.0):
-    rx, ry = 218 * s, 98 * s
-    body_h = 252 * s
+def draw_mug(cv, cx, cy, w, heart_tilt, heart_flip, drip_side=1, heart_dx=0,
+             messy=False):
+    """Big teal mug; cy is the centre of the latte surface ellipse."""
+    rim_rx, rim_ry = w / 2, w * 0.185
+    body_h = w * 0.62
     # saucer
-    cv.ellipse_o(cx, rim_y + body_h + 26 * s, 252 * s, 40 * s, CREAM, ow=6)
-    cv.ellipse(cx, rim_y + body_h + 22 * s, 196 * s, 28 * s, (238, 214, 176))
-    # handle, kept high so its hole stays on the wall colour
-    cv.ellipse_o(cx + rx + 30 * s, rim_y + 108 * s, 62 * s, 78 * s, TEAL, ow=6)
-    cv.ellipse(cx + rx + 36 * s, rim_y + 108 * s, 35 * s, 50 * s, (249, 214, 170))
-    # body: tapered, rounded bottom
-    left = bez((cx - rx, rim_y), (cx - rx + 4 * s, rim_y + 150 * s),
-               (cx - rx + 26 * s, rim_y + body_h - 40 * s), (cx - 150 * s, rim_y + body_h))
-    bottom = bez((cx - 150 * s, rim_y + body_h), (cx - 60 * s, rim_y + body_h + 22 * s),
-                 (cx + 60 * s, rim_y + body_h + 22 * s), (cx + 150 * s, rim_y + body_h))
-    right = bez((cx + 150 * s, rim_y + body_h), (cx + rx - 26 * s, rim_y + body_h - 40 * s),
-                (cx + rx - 4 * s, rim_y + 150 * s), (cx + rx, rim_y))
-    body = left + bottom + right
-    cv.polygon_o(body, TEAL, ow=7)
-    # shading + highlight stripes
-    cv.polygon([(cx - rx + 26 * s, rim_y + 60 * s), (cx - rx + 74 * s, rim_y + 60 * s),
-                (cx - 128 * s, rim_y + body_h - 26 * s), (cx - 162 * s, rim_y + body_h - 26 * s)], TEAL_D)
-    cv.polygon([(cx + 52 * s, rim_y + 78 * s), (cx + 82 * s, rim_y + 78 * s),
-                (cx + 72 * s, rim_y + body_h - 44 * s), (cx + 46 * s, rim_y + body_h - 44 * s)], TEAL_L)
-    # little painted dot row on mug
-    for i in range(5):
-        cv.ellipse(cx - 96 * s + i * 48 * s, rim_y + 208 * s, 10 * s, 10 * s, CREAM)
-    # rim + coffee
-    cv.ellipse_o(cx, rim_y, rx, ry, CREAM, ow=7)
-    cv.ellipse(cx, rim_y, rx - 24 * s, ry - 20 * s, COFFEE)
-    cv.ellipse(cx - 96 * s, rim_y - 34 * s, 76 * s, 28 * s, COFFEE_L)
-    # the crooked heart, the gag. Shifted a touch right so the milk stream
-    # lands on the fat left lobe and leaves the deep notch (with dark coffee
-    # showing through it) completely uncovered. Most of the foam sits inside
-    # the coffee ellipse; only the swollen lobe pokes above the rim and the
-    # bent tip escapes over the front edge.
-    heart = crooked_heart(cx + 4 * s, rim_y - 10 * s, 320 * s, 192 * s, bend=bend)
-    cv.polygon(heart, FOAM)
-    # thin warm-tan edge so the foam silhouette stays crisp even where it
-    # crosses the pale rim -- shading, not a dark outline
-    cv.thick_line(heart + [heart[0]], 10 * s, (214, 172, 124))
-    cv.polygon(heart, FOAM)
-    # inner echo of the same crooked outline, like the ring a real pour
-    # leaves in the foam; it repeats the notch/lobes/tip cue inside
-    echo = crooked_heart(cx + 4 * s, rim_y - 2 * s, 262 * s, 154 * s, bend=bend)
-    cv.thick_line(echo + [echo[0]], 5 * s, (240, 220, 184))
-    # splash dots
-    for dx, dy, r in [(-172, -34, 9), (164, 30, 8), (142, -56, 6), (-150, 48, 6)]:
-        cv.ellipse(cx + dx * s, rim_y + dy * s, r * s, r * s, FOAM)
-    # foam drip escaping over the front rim, one connected blob
-    dx = cx + 126 * s
-    top_y = rim_y + ry - 18 * s
-    drip_pts = [(dx - 26 * s, top_y), (dx + 26 * s, top_y),
-                (dx + 17 * s, top_y + 52 * s * drip), (dx + 13 * s, top_y + 84 * s * drip),
-                (dx - 13 * s, top_y + 84 * s * drip), (dx - 17 * s, top_y + 50 * s * drip)]
-    cv.polygon(drip_pts, FOAM)
-    cv.thick_line(drip_pts + [drip_pts[0]], 5 * s, (226, 194, 150))
-    cv.polygon(drip_pts, FOAM)
-    cv.ellipse(dx, top_y + 6 * s, 30 * s * drip, 18 * s, FOAM)
-    cv.ellipse(dx, top_y + 86 * s * drip, 14 * s, 16 * s, FOAM)
-    return (cx - 6 * s, rim_y)
-
-
-def owl(cv, cx, cy, s, lid=0.75, expr=1.0, wing_to=None):
-    # ear tufts, short and feathery (not cat ears)
-    for sgn in (-1, 1):
-        cv.polygon_o([(cx + sgn * 74 * s, cy - 132 * s), (cx + sgn * 132 * s, cy - 196 * s),
-                      (cx + sgn * 124 * s, cy - 100 * s)], BROWN_D, ow=5)
-        cv.polygon([(cx + sgn * 96 * s, cy - 128 * s), (cx + sgn * 140 * s, cy - 168 * s),
-                    (cx + sgn * 126 * s, cy - 108 * s)], BROWN)
-    # ruffled feather spikes along the top of the head only
-    for i in range(11):
-        a = math.pi * (1.14 + 0.72 * i / 10)
-        bx, by = cx + 146 * s * math.cos(a), cy - 6 * s + 168 * s * math.sin(a)
-        ln = (24 if i % 2 else 14) * s
-        tip = (bx + ln * math.cos(a), by + ln * math.sin(a))
-        side = a + math.pi / 2
-        p1 = (bx + 13 * s * math.cos(side), by + 13 * s * math.sin(side))
-        p2 = (bx - 13 * s * math.cos(side), by - 13 * s * math.sin(side))
-        cv.polygon([p1, tip, p2], BROWN_D if i % 2 else BROWN)
+    ell(cv, cx, cy + body_h + 26, rim_rx * 1.12, 34, (252, 238, 210),
+        outline=INK, ow=6)
+    ell(cv, cx, cy + body_h + 22, rim_rx * 0.82, 22, (240, 216, 178))
+    # handle (kept tight so it never clips the frame edge)
+    handle = arc(cx + rim_rx + 26, cy + body_h * 0.42, 52, 78,
+                 -math.pi * 0.52, math.pi * 0.52)
+    line(cv, handle, 34, INK)
+    line(cv, handle, 22, TEAL)
     # body
-    cv.ellipse_o(cx, cy, 150 * s, 176 * s, BROWN, ow=7)
-    # cheek ruffles
-    for sgn in (-1, 1):
-        for j in range(3):
-            bx, by = cx + sgn * 140 * s, cy - 40 * s + j * 44 * s
-            cv.polygon([(bx, by - 16 * s), (bx + sgn * 34 * s, by + 8 * s), (bx, by + 26 * s)], BROWN_L)
-    # belly
-    cv.ellipse(cx, cy + 76 * s, 98 * s, 104 * s, BELLY)
-    # far wing (left, resting)
-    wing = bez((cx - 128 * s, cy - 30 * s), (cx - 196 * s, cy + 40 * s),
-               (cx - 176 * s, cy + 140 * s), (cx - 104 * s, cy + 150 * s)) + \
-           bez((cx - 104 * s, cy + 150 * s), (cx - 128 * s, cy + 70 * s),
-               (cx - 116 * s, cy + 10 * s), (cx - 128 * s, cy - 30 * s))
-    cv.polygon_o(wing, BROWN_D, ow=6)
-    for j in range(3):
-        cv.thick_line(bez((cx - 150 * s, cy + 30 * s + j * 36 * s),
-                          (cx - 128 * s, cy + 52 * s + j * 36 * s),
-                          (cx - 116 * s, cy + 66 * s + j * 36 * s),
-                          (cx - 112 * s, cy + 92 * s + j * 36 * s)), 6 * s, BROWN)
-    # reaching wing toward the pitcher, drawn before the apron so its
-    # shoulder tucks behind the body and only the tapered arm emerges
-    if wing_to:
-        tx, ty = wing_to
-        sx0, sy0 = cx + 92 * s, cy + 78 * s
-        arm = bez((sx0, sy0), ((sx0 + tx) / 2 + 38 * s, (sy0 + ty) / 2 + 30 * s),
-                  (tx - 20 * s, ty + 40 * s), (tx, ty))
-        cv.thick_line(arm, 66 * s, INK, taper=True)
-        cv.thick_line(arm, 54 * s, BROWN_D, taper=True)
-        cv.thick_line(bez((sx0 + 10 * s, sy0 - 8 * s),
-                          ((sx0 + tx) / 2 + 42 * s, (sy0 + ty) / 2 + 16 * s),
-                          (tx - 18 * s, ty + 26 * s), (tx - 4 * s, ty - 2 * s)),
-                      7 * s, BROWN)
-        cv.ellipse_o(tx, ty, 21 * s, 17 * s, BROWN_D, ow=4)
-    # apron: narrow bib flaring to a skirt, neck strap, waist tie
-    apron = [(cx - 62 * s, cy + 2 * s), (cx + 62 * s, cy + 2 * s),
-             (cx + 80 * s, cy + 84 * s), (cx + 104 * s, cy + 148 * s),
-             (cx + 82 * s, cy + 176 * s), (cx - 82 * s, cy + 176 * s),
-             (cx - 104 * s, cy + 148 * s), (cx - 80 * s, cy + 84 * s)]
-    cv.polygon_o(apron, TEAL, ow=6)
-    strap = bez((cx - 54 * s, cy + 6 * s), (cx - 44 * s, cy - 58 * s),
-                (cx + 44 * s, cy - 58 * s), (cx + 54 * s, cy + 6 * s))
-    cv.thick_line(strap, 19 * s, INK)
-    cv.thick_line(strap, 11 * s, TEAL_D)
-    cv.thick_line([(cx - 80 * s, cy + 84 * s), (cx + 80 * s, cy + 84 * s)], 13 * s, TEAL_D)
-    cv.ellipse_o(cx - 88 * s, cy + 84 * s, 17 * s, 12 * s, TEAL_D, ow=3)
-    # pocket + spoon
-    cv.thick_line([(cx + 18 * s, cy + 96 * s), (cx + 44 * s, cy + 52 * s)], 9 * s, METAL_D)
-    cv.ellipse_o(cx + 50 * s, cy + 44 * s, 13 * s, 18 * s, METAL, ow=3, oc=METAL_D)
-    cv.polygon_o([(cx - 6 * s, cy + 96 * s), (cx + 66 * s, cy + 96 * s),
-                  (cx + 60 * s, cy + 152 * s), (cx + 2 * s, cy + 152 * s)], TEAL_D, ow=5)
-    # stray feather stuck on apron
-    feather = bez((cx - 58 * s, cy + 128 * s), (cx - 30 * s, cy + 96 * s),
-                  (cx - 6 * s, cy + 104 * s), (cx - 14 * s, cy + 140 * s)) + \
-              bez((cx - 14 * s, cy + 140 * s), (cx - 36 * s, cy + 146 * s),
-                  (cx - 52 * s, cy + 142 * s), (cx - 58 * s, cy + 128 * s))
-    cv.polygon_o(feather, CREAM, ow=3, oc=BROWN_D)
-    cv.thick_line([(cx - 54 * s, cy + 132 * s), (cx - 16 * s, cy + 112 * s)], 4 * s, BROWN_L)
-    # facial discs
-    cv.ellipse(cx - 58 * s, cy - 76 * s, 64 * s, 60 * s, BELLY)
-    cv.ellipse(cx + 58 * s, cy - 76 * s, 64 * s, 60 * s, BELLY)
-    # blush
-    cv.ellipse(cx - 104 * s, cy - 34 * s, 24 * s * expr, 14 * s, PINK)
-    cv.ellipse(cx + 104 * s, cy - 34 * s, 24 * s * expr, 14 * s, PINK)
-    # sleepy left eye, half-shut rather than closed: the heavy lid sags
-    # about three quarters of the way down at its lowest point, but the
-    # eyeball is rolled low, so a crescent of white and the bottom of the
-    # pupil still peek out sleepily underneath it
-    ex, ey, erx, ery = cx - 58 * s, cy - 80 * s, 35 * s, 38 * s
-    cv.ellipse_o(ex, ey, erx, ery, WHITE, ow=4)
-    cv.ellipse(ex + 10 * s, ey + 19 * s, 17 * s, 19 * s, (92, 52, 30))
-    cv.ellipse(ex + 11 * s, ey + 20 * s, 10 * s, 12 * s, BLACK)
-    chord_y = ey - ery + 2 * ery * lid * 0.82
-    lid_pts = []
-    for i in range(21):
-        a = math.pi + math.pi * i / 20          # top arc, left to right
-        lid_pts.append((ex + erx * math.cos(a), ey + ery * math.sin(a)))
-    sag = [(ex + erx - 2 * erx * i / 20,
-            chord_y + 8 * s * math.sin(math.pi * i / 20)) for i in range(21)]
-    cv.polygon(lid_pts + sag, (198, 140, 92))
-    cv.thick_line(list(reversed(sag)), 8 * s, INK)
-    # a drowsy glint low in the visible crescent, below the lid line
-    cv.ellipse(ex + 5 * s, ey + 27 * s, 4.5 * s, 4.5 * s, WHITE)
-    for k in (-0.55, 0.0, 0.55):                # drowsy lashes
-        lx = ex + k * erx
-        ly = chord_y + 8 * s * math.sin(math.pi * (0.5 - k / 2))
-        cv.thick_line([(lx, ly), (lx + k * 10 * s, ly + 14 * s)], 6 * s, INK)
-    # wide earnest right eye, staring at the heart
-    ex2, ey2 = cx + 58 * s, cy - 80 * s
-    cv.ellipse_o(ex2, ey2, 37 * s, 41 * s, WHITE, ow=4)
-    cv.ellipse(ex2 + 12 * s, ey2 + 10 * s, 19 * s, 22 * s, (92, 52, 30))
-    cv.ellipse(ex2 + 14 * s, ey2 + 12 * s, 11 * s, 13 * s, BLACK)
-    cv.ellipse(ex2 + 8 * s, ey2 + 2 * s, 6 * s, 6 * s, WHITE)
-    cv.ellipse(ex2 + 20 * s, ey2 + 20 * s, 3.5 * s, 3.5 * s, WHITE)
-    # brows: one droopy, one raised earnest
-    cv.thick_line(bez((cx - 96 * s, cy - 128 * s), (cx - 66 * s, cy - 116 * s),
-                      (cx - 36 * s, cy - 118 * s), (cx - 22 * s, cy - 130 * s)), 9 * s, BROWN_D)
-    cv.thick_line(bez((cx + 24 * s, cy - 140 * s), (cx + 56 * s, cy - 152 * s),
-                      (cx + 88 * s, cy - 146 * s), (cx + 98 * s, cy - 132 * s)), 9 * s, BROWN_D)
-    # beak, tiny and earnest
-    cv.polygon_o([(cx - 17 * s, cy - 44 * s), (cx + 17 * s, cy - 44 * s),
-                  (cx, cy - 16 * s)], ORANGE, ow=4)
-    # feet on the table
-    for sgn in (-1, 1):
-        fx = cx + sgn * 56 * s
-        cv.ellipse_o(fx, cy + 182 * s, 34 * s, 15 * s, ORANGE, ow=4)
-        for t in (-16, 0, 16):
-            cv.thick_line([(fx + t * s, cy + 172 * s), (fx + t * s, cy + 192 * s)], 5 * s, INK)
-    # (reaching wing is drawn earlier, before the apron)
+    body = (bez((cx - rim_rx, cy), (cx - rim_rx + 6, cy + body_h * 0.62),
+                (cx - rim_rx * 0.72, cy + body_h), (cx - rim_rx * 0.42, cy + body_h))
+            + [(cx + rim_rx * 0.42, cy + body_h)]
+            + bez((cx + rim_rx * 0.42, cy + body_h), (cx + rim_rx * 0.72, cy + body_h),
+                  (cx + rim_rx - 6, cy + body_h * 0.62), (cx + rim_rx, cy)))
+    shape(cv, body, TEAL, outline=INK, ow=8)
+    # side shading + highlight stripe
+    shade = [(cx + rim_rx * 0.55, cy + 26), (cx + rim_rx - 14, cy + 10),
+             (cx + rim_rx * 0.78, cy + body_h - 16), (cx + rim_rx * 0.45, cy + body_h - 8)]
+    shape(cv, shade, TEAL_DARK, outline=None, alpha=0.55)
+    stripe = [(cx - rim_rx * 0.78, cy + 34), (cx - rim_rx * 0.6, cy + 34),
+              (cx - rim_rx * 0.52, cy + body_h - 30), (cx - rim_rx * 0.66, cy + body_h - 30)]
+    shape(cv, stripe, TEAL_LIGHT, outline=None, alpha=0.8)
+    # polka dots
+    for i in range(5):
+        ell(cv, cx - rim_rx * 0.52 + i * rim_rx * 0.26, cy + body_h * 0.72,
+            11, 11, (255, 244, 214))
+    # rim + coffee surface (wide ellipse, only mildly squashed)
+    ell(cv, cx, cy, rim_rx, rim_ry, (255, 244, 220), outline=INK, ow=8)
+    ell(cv, cx, cy, rim_rx * 0.9, rim_ry * 0.82, COFFEE)
+    ell(cv, cx - rim_rx * 0.3, cy - rim_ry * 0.25, rim_rx * 0.42, rim_ry * 0.34,
+        COFFEE_DARK, alpha=0.5)
+    # foam splashes on the coffee
+    for dx, dy, r in [(-0.78, 0.3, 9), (0.8, -0.15, 8), (0.62, 0.5, 6),
+                      (-0.55, -0.55, 6)]:
+        ell(cv, cx + dx * rim_rx, cy + dy * rim_ry, r, r * 0.7, FOAM)
+    # THE HEART: drawn nearly frontal (cheated perspective) so the crooked
+    # shape reads instantly; it overflows the rim a little, like real foam.
+    hs = w / 430.0
+    if messy:
+        draw_heart(cv, cx - 6 + heart_dx, cy - 38 * hs, hs * 0.94,
+                   heart_tilt, heart_flip, messy=True)
+    else:
+        draw_heart(cv, cx - 6 + heart_dx, cy - 34 * hs, hs, heart_tilt,
+                   heart_flip)
+    # foam drip spilling over the front rim
+    dx = cx + drip_side * rim_rx * 0.62
+    if messy:
+        # big lazy drip hanging far down the mug wall, wavy and uneven,
+        # with a fat blob at the end that is about to fall
+        drip = (bez((dx - 27, cy + rim_ry * 0.4), (dx - 34, cy + 92),
+                    (dx - 8, cy + 128), (dx - 14, cy + 168))
+                + bez((dx - 14, cy + 168), (dx - 16, cy + 198),
+                      (dx + 22, cy + 198), (dx + 20, cy + 164))
+                + bez((dx + 20, cy + 164), (dx + 30, cy + 110),
+                      (dx + 30, cy + 70), (dx + 26, cy + rim_ry * 0.38)))
+        shape(cv, drip, FOAM, outline=(196, 138, 84), ow=5)
+        ell(cv, dx + 2, cy + rim_ry * 0.42, 38, 18, FOAM)
+        ell(cv, dx + 3, cy + 182, 19, 17, FOAM)
+        # escaped splashes: one on the mug wall, one on the table
+        ell(cv, dx - 62, cy + 150, 11, 9, FOAM, outline=(196, 138, 84), ow=4)
+        ell(cv, dx + 58, cy + 122, 8, 7, FOAM, outline=(196, 138, 84), ow=4)
+        ell(cv, dx - 30, cy + body_h + 44, 16, 7, FOAM,
+            outline=(196, 138, 84), ow=4)
+    else:
+        drip = (bez((dx - 22, cy + rim_ry * 0.55), (dx - 24, cy + 74),
+                    (dx - 12, cy + 100), (dx, cy + 108))
+                + bez((dx, cy + 108), (dx + 16, cy + 98), (dx + 24, cy + 70),
+                      (dx + 22, cy + rim_ry * 0.5)))
+        shape(cv, drip, FOAM, outline=(196, 138, 84), ow=5)
+        ell(cv, dx, cy + rim_ry * 0.52, 30, 15, FOAM)
+    # steam curls: soft, thin, lazy
+    for sx, ph in [(cx + rim_rx * 0.55, 0.0), (cx + rim_rx * 0.82, 1.6)]:
+        pts = [(sx + 26 * math.sin(ph + t * 3.4), cy - 78 - t * 138)
+               for t in [i / 22 for i in range(23)]]
+        line(cv, pts, 10, WHITE, alpha=0.38)
 
 
-def pitcher_and_milk(cv, px, py, s, target):
-    # milk stream first: a clear falling arc from spout down to the heart
-    spout = (px + 76 * s, py + 2 * s)
-    stream = bez(spout, (spout[0] + 58 * s, spout[1] + 26 * s),
-                 (target[0] + 6 * s, target[1] - 110 * s), target, n=36)
-    cv.thick_line(stream, 23 * s, (222, 206, 180), taper=True)
-    cv.thick_line(stream, 16 * s, WHITE, taper=True)
-    cv.ellipse(target[0], target[1] + 4 * s, 17 * s, 10 * s, WHITE)
-    for dx, dy, r in [(44, 58, 6), (66, 104, 5)]:
-        cv.ellipse(spout[0] + dx * s, spout[1] + dy * s, r * s, r * 1.6 * s, WHITE)
+def draw_pitcher(cv, cx, cy, s=1.0):
+    """Milk pitcher tilted toward the mug; returns spout tip (1024 coords)."""
+    body = [(cx - 62 * s, cy - 52 * s), (cx + 58 * s, cy - 66 * s),
+            (cx + 44 * s, cy + 66 * s), (cx - 44 * s, cy + 74 * s)]
     # handle
-    cv.thick_line(bez((px - 52 * s, py - 26 * s), (px - 104 * s, py - 6 * s),
-                      (px - 100 * s, py + 58 * s), (px - 46 * s, py + 66 * s)), 15 * s, INK)
-    cv.thick_line(bez((px - 52 * s, py - 26 * s), (px - 104 * s, py - 6 * s),
-                      (px - 100 * s, py + 58 * s), (px - 46 * s, py + 66 * s)), 8 * s, METAL_D)
-    # tilted jug body
-    jug = [(px - 58 * s, py - 44 * s), (px + 30 * s, py - 58 * s),
-           (px + 84 * s, py - 16 * s), (px + 66 * s, py + 4 * s),
-           (px + 44 * s, py + 82 * s), (px - 34 * s, py + 96 * s),
-           (px - 62 * s, py + 30 * s)]
-    cv.polygon_o(jug, METAL, ow=6)
-    cv.polygon([(px - 40 * s, py - 30 * s), (px - 8 * s, py - 38 * s),
-                (px - 2 * s, py + 84 * s), (px - 26 * s, py + 88 * s)], (228, 236, 242))
-    cv.ellipse_o(px - 8 * s, py - 50 * s, 52 * s, 15 * s, WHITE, ow=4, oc=METAL_D)
+    handle = arc(cx - 66 * s, cy + 2 * s, 30 * s, 42 * s,
+                 math.pi * 0.45, math.pi * 1.55)
+    line(cv, handle, 15 * s, INK)
+    line(cv, handle, 9 * s, PITCHER_DARK)
+    shape(cv, body, PITCHER, outline=INK, ow=7)
+    shade = [(cx + 16 * s, cy - 60 * s), (cx + 58 * s, cy - 66 * s),
+             (cx + 44 * s, cy + 66 * s), (cx + 8 * s, cy + 70 * s)]
+    shape(cv, shade, PITCHER_DARK, outline=None, alpha=0.65)
+    # spout
+    spout = [(cx + 52 * s, cy - 64 * s), (cx + 104 * s, cy - 40 * s),
+             (cx + 58 * s, cy - 18 * s)]
+    shape(cv, spout, PITCHER, outline=INK, ow=6)
+    # milk surface
+    ell(cv, cx - 2 * s, cy - 58 * s, 60 * s, 17 * s, WHITE, outline=INK, ow=6)
+    return (cx + 100 * s, cy - 38 * s)
 
 
-def steam(cv, cx, rim_y, s):
-    # both curls on the right, clear of pitcher and milk stream
-    for dx, ph in [(128, 0.0), (196, 1.4)]:
-        pts = []
-        for i in range(25):
-            t = i / 24
-            pts.append((cx + dx * s + 22 * s * math.sin(ph + t * 5.2),
-                        rim_y - 40 * s - t * 122 * s))
-        cv.thick_line(pts, 15 * s, (242, 224, 198))
-        cv.thick_line(pts, 9 * s, (255, 248, 230))
+def draw_owl(cv, cx, cy, s, lid=0.68, chunky_ruffles=False):
+    """Big lovable drowsy owl. (cx, cy) = head centre, s = scale.
+    Returns the wingtip position that holds the pitcher."""
+    def X(dx):
+        return cx + dx * s
+
+    def Y(dy):
+        return cy + dy * s
+
+    # tail feathers peeking at lower left
+    for ang in (-0.5, -0.15, 0.2):
+        tip = (X(-196) + 60 * s * math.sin(ang), Y(330) + 46 * s * math.cos(ang))
+        shape(cv, [(X(-168), Y(268)), tip, (X(-118), Y(300))], OWL_DARK,
+              outline=INK, ow=6)
+    # body
+    body = (bez((X(-178), Y(120)), (X(-196), Y(300)), (X(-120), Y(408)),
+                (X(0), Y(412)))
+            + bez((X(0), Y(412)), (X(120), Y(408)), (X(196), Y(300)),
+                  (X(178), Y(120)))
+            + bez((X(178), Y(120)), (X(120), Y(40)), (X(-120), Y(40)),
+                  (X(-178), Y(120))))
+    shape(cv, body, OWL, outline=INK, ow=8)
+    # ear tufts: short and blunt so they read owl, not cat
+    for side in (-1, 1):
+        tuft = [(X(side * 122), Y(-122)), (X(side * 188), Y(-216)),
+                (X(side * 198), Y(-92)), (X(side * 148), Y(-68))]
+        shape(cv, tuft, OWL, outline=INK, ow=7)
+        inner = [(X(side * 146), Y(-112)), (X(side * 178), Y(-182)),
+                 (X(side * 184), Y(-100))]
+        shape(cv, inner, OWL_DARK, outline=None)
+    # head
+    ell(cv, cx, cy, 196 * s, 178 * s, OWL, outline=INK, ow=8)
+    # ruffled stray feathers around the head
+    ruffles = [(-186, -36, -216, -50), (-176, 44, -210, 54), (-140, 126, -168, 150),
+               (186, -26, 214, -36), (180, 58, 212, 70), (-70, -166, -82, -196),
+               (36, -174, 32, -204), (110, -148, 126, -176)]
+    if chunky_ruffles:
+        # soft rounded feather tufts drooping at sleepy angles (bed-head):
+        # short, wide, round-tipped so they read as ruffled feathers,
+        # never as spikes. A couple flop sideways on top.
+        tufts = [(-182, -58, -226, -48), (-192, 22, -238, 52),
+                 (-176, 96, -214, 134), (186, -42, 228, -34),
+                 (190, 48, 232, 78), (-104, -152, -146, -178),
+                 (-24, -174, -62, -200), (58, -168, 30, -204),
+                 (128, -134, 164, -156)]
+        for x1, y1, x2, y2 in tufts:
+            dx, dy = x2 - x1, y2 - y1
+            ln = math.hypot(dx, dy) or 1.0
+            pxn, pyn = -dy / ln, dx / ln          # perpendicular
+            wid = 19.0
+            b1 = (x1 + pxn * wid, y1 + pyn * wid)
+            b2 = (x1 - pxn * wid, y1 - pyn * wid)
+            m1 = (x1 + dx * 0.62 + pxn * wid * 0.95,
+                  y1 + dy * 0.62 + pyn * wid * 0.95)
+            m2 = (x1 + dx * 0.62 - pxn * wid * 0.95,
+                  y1 + dy * 0.62 - pyn * wid * 0.95)
+            leaf_local = (bez(b1, m1, (x2 + pxn * 9, y2 + pyn * 9), (x2, y2))
+                          + bez((x2, y2), (x2 - pxn * 9, y2 - pyn * 9), m2, b2))
+            leaf = [(X(x), Y(y)) for x, y in leaf_local]
+            shape(cv, leaf, OWL, outline=INK, ow=5)
+            shaft = bez((x1, y1), (x1 + dx * 0.3, y1 + dy * 0.3 + 5),
+                        (x1 + dx * 0.55, y1 + dy * 0.55 + 7),
+                        (x1 + dx * 0.72, y1 + dy * 0.72 + 6))
+            line(cv, [(X(x), Y(y)) for x, y in shaft], 3.5 * s,
+                 (205, 152, 104), alpha=0.65)
+    else:
+        for x1, y1, x2, y2 in ruffles:
+            mid = ((X(x1) + X(x2)) / 2 + 10 * s, (Y(y1) + Y(y2)) / 2)
+            shape(cv, [(X(x1), Y(y1)), (X(x2), Y(y2)), mid], OWL_DARK,
+                  outline=INK, ow=5)
+    # cream face mask (two lobes + chin)
+    ell(cv, X(-72), Y(6), 96 * s, 108 * s, FACE)
+    ell(cv, X(72), Y(6), 96 * s, 108 * s, FACE)
+    chin = bez((X(-140), Y(52)), (X(-90), Y(158)), (X(90), Y(158)), (X(140), Y(52)))
+    shape(cv, chin + [(X(60), Y(96)), (X(-60), Y(96))], FACE, outline=None)
+    ell(cv, X(-72), Y(6), 96 * s, 108 * s, FACE)
+    ell(cv, X(72), Y(6), 96 * s, 108 * s, FACE)
+    # gentle raised brows (soft arcs, NOT angled = sleepy, not angry)
+    for side in (-1, 1):
+        brow = arc(X(side * 74), Y(-58), 52 * s, 30 * s,
+                   math.pi * 1.12, math.pi * 1.88)
+        line(cv, brow, 8 * s, OWL_DEEP)
+    # --- half-shut sleepy eye (left): heavy soft lid, pupil peeking low ---
+    ex, ey, erx, ery = X(-74), Y(8), 47 * s, 56 * s
+    ell(cv, ex, ey, erx, ery, WHITE, outline=INK, ow=6)
+    ell(cv, ex + 6 * s, ey + 34 * s, 19 * s, 21 * s, (46, 28, 20))
+    ell(cv, ex + 12 * s, ey + 26 * s, 6 * s, 6 * s, WHITE)
+    lid_y = ey - ery + 2 * ery * lid
+    lid_pts = (arc(ex, ey, erx + 3 * s, ery + 3 * s, math.pi, 2 * math.pi)
+               + bez((ex + erx + 3 * s, ey), (ex + erx * 0.4, lid_y + 26 * s),
+                     (ex - erx * 0.4, lid_y + 26 * s), (ex - erx - 3 * s, ey)))
+    shape(cv, lid_pts, (176, 122, 80), outline=None)
+    lid_edge = bez((ex - erx - 2 * s, ey - 2 * s), (ex - erx * 0.4, lid_y + 24 * s),
+                   (ex + erx * 0.4, lid_y + 24 * s), (ex + erx + 2 * s, ey - 2 * s))
+    line(cv, lid_edge, 7 * s, INK)
+    # droopy lashes under the lid edge
+    for t in (0.22, 0.5, 0.78):
+        lx = ex - erx + 2 * erx * t
+        ly = lid_y + 18 * s + 8 * s * math.sin(t * math.pi)
+        line(cv, [(lx, ly), (lx - 2 * s, ly + 11 * s)], 5 * s, INK)
+    # --- wide earnest eye (right), gaze toward the heart ---
+    ex2, ey2 = X(76), Y(2)
+    ell(cv, ex2, ey2, 50 * s, 60 * s, WHITE, outline=INK, ow=6)
+    ell(cv, ex2 + 16 * s, ey2 + 16 * s, 26 * s, 30 * s, (46, 28, 20))
+    ell(cv, ex2 + 26 * s, ey2 + 4 * s, 10 * s, 10 * s, WHITE)
+    ell(cv, ex2 + 6 * s, ey2 + 30 * s, 5 * s, 5 * s, WHITE)
+    # beak: small orange diamond, slightly open with effort
+    beak = [(X(-26), Y(66)), (X(26), Y(66)), (X(0), Y(104))]
+    shape(cv, beak, BEAK, outline=INK, ow=6)
+    line(cv, [(X(-26), Y(66)), (X(26), Y(66))], 5 * s, (196, 104, 30))
+    # blush
+    ell(cv, X(-128), Y(84), 34 * s, 19 * s, BLUSH, alpha=0.75)
+    ell(cv, X(130), Y(84), 34 * s, 19 * s, BLUSH, alpha=0.75)
+    # belly patch under apron edges
+    ell(cv, cx, Y(330), 118 * s, 96 * s, BELLY)
+    # apron: bib + skirt, teal with straps, pocket and spoon
+    for side in (-1, 1):
+        line(cv, [(X(side * 66), Y(150)), (X(side * 92), Y(196))], 17 * s, TEAL_DARK)
+    apron = [(X(-104), Y(196)), (X(104), Y(196)), (X(140), Y(398)),
+             (X(-140), Y(398))]
+    shape(cv, apron, TEAL, outline=INK, ow=8)
+    shade = [(X(40), Y(196)), (X(104), Y(196)), (X(140), Y(398)), (X(72), Y(398))]
+    shape(cv, shade, TEAL_DARK, outline=None, alpha=0.5)
+    line(cv, [(X(-104), Y(196)), (X(104), Y(196))], 7 * s, INK)
+    line(cv, [(X(-128), Y(378)), (X(128), Y(378))], 4 * s, TEAL_LIGHT, alpha=0.8)
+    ell(cv, cx, Y(214), 11 * s, 11 * s, (250, 214, 130), outline=INK, ow=4)
+    # pocket
+    pocket = [(X(-52), Y(300)), (X(52), Y(300)), (X(44), Y(382)), (X(-44), Y(382))]
+    shape(cv, pocket, TEAL_DARK, outline=INK, ow=6)
+    arc_pts = arc(cx, Y(318), 34 * s, 16 * s, 0.15 * math.pi, 0.85 * math.pi)
+    line(cv, arc_pts, 5 * s, TEAL_LIGHT)
+    # spoon poking out of the pocket
+    line(cv, [(X(38), Y(306)), (X(74), Y(238))], 9 * s, PITCHER_DARK)
+    ell(cv, X(80), Y(226), 17 * s, 23 * s, PITCHER, outline=INK, ow=5)
+    ell(cv, X(74), Y(218), 6 * s, 9 * s, WHITE, alpha=0.8)
+    # one stray feather stuck on the apron
+    feather = bez((X(-88), Y(268)), (X(-66), Y(244)), (X(-44), Y(252)),
+                  (X(-40), Y(276))) + bez((X(-40), Y(276)), (X(-62), Y(288)),
+                                          (X(-84), Y(286)), (X(-88), Y(268)))
+    shape(cv, feather, (250, 238, 214), outline=(196, 160, 110), ow=4)
+    line(cv, [(X(-86), Y(270)), (X(-44), Y(272))], 3.5 * s, (196, 160, 110))
+    # resting left wing over the apron side
+    wing = (bez((X(-150), Y(168)), (X(-206), Y(240)), (X(-196), Y(360)),
+                (X(-138), Y(392)))
+            + bez((X(-138), Y(392)), (X(-104), Y(330)), (X(-102), Y(230)),
+                  (X(-116), Y(176))))
+    shape(cv, wing, OWL_DARK, outline=INK, ow=7)
+    for dy in (258, 306, 350):
+        pts = arc(X(-152), Y(dy - 26), 34 * s, 26 * s, 0.2 * math.pi, 0.8 * math.pi)
+        line(cv, pts, 5 * s, OWL_DEEP, alpha=0.8)
+    # feet on the table
+    for side in (-1, 1):
+        for toe in (-1, 0, 1):
+            ell(cv, X(side * 74 + toe * 26), Y(424), 17 * s, 14 * s, BEAK,
+                outline=INK, ow=5)
+    # reaching right wing (drawn last, holds the pitcher)
+    reach = (bez((X(128), Y(190)), (X(226), Y(196)), (X(286), Y(168)),
+                 (X(308), Y(128)))
+             + bez((X(308), Y(128)), (X(262), Y(226)), (X(196), Y(262)),
+                   (X(140), Y(258))))
+    shape(cv, reach, OWL_DARK, outline=INK, ow=7)
+    return (X(300), Y(140))
 
 
-VARIANTS = {
-    # owl(cx,cy,s)  mug(cx,rim_y,s)  bend drip lid expr owl_first
-    "A": dict(owl=(312, 612, 1.00), mug=(692, 624, 1.00), bend=1.0, drip=1.0, lid=0.75, expr=1.0, owl_first=False, pdx=-150),
-    "B": dict(owl=(288, 602, 1.00), mug=(596, 656, 1.12), bend=1.0, drip=1.0, lid=0.75, expr=1.0, owl_first=True, pdx=-110),
-    "C": dict(owl=(326, 584, 1.24), mug=(736, 688, 0.82), bend=1.0, drip=1.0, lid=0.78, expr=1.35, owl_first=False, pdx=-150),
-    "D": dict(owl=(312, 612, 1.00), mug=(692, 624, 1.00), bend=1.7, drip=1.25, lid=0.90, expr=1.1, owl_first=False, pdx=-150),
-}
-DEFAULT_VARIANT = "A"
-
-
-def render(variant):
-    cfg = VARIANTS[variant]
+def render(variant="A"):
     cv = Canvas()
     background(cv)
-    ocx, ocy, os_ = cfg["owl"]
-    mcx, mrim, ms = cfg["mug"]
-    px, py = mcx + cfg["pdx"] * ms, mrim - 168 * ms
-    if cfg["owl_first"]:
-        owl(cv, ocx, ocy, os_, lid=cfg["lid"], expr=cfg["expr"], wing_to=(px - 66, py + 30))
-        heart_c = mug(cv, mcx, mrim, ms, cfg["bend"], cfg["drip"])
-    else:
-        heart_c = mug(cv, mcx, mrim, ms, cfg["bend"], cfg["drip"])
-        owl(cv, ocx, ocy, os_, lid=cfg["lid"], expr=cfg["expr"], wing_to=(px - 66, py + 30))
-    steam(cv, mcx, mrim, ms)
-    pitcher_and_milk(cv, px, py, 0.92, (heart_c[0] - 18 * ms, heart_c[1] - 52 * ms))
-    return cv.downsample()
+    if variant == "A":
+        # hero balance: big owl left, big mug right, heart tilted left-down
+        ell(cv, 330, 820, 230, 24, (120, 74, 44), alpha=0.35)
+        ell(cv, 692, 934, 260, 30, (120, 74, 44), alpha=0.35)
+        draw_mug(cv, 688, 646, 472, heart_tilt=-13, heart_flip=1, heart_dx=20)
+        hand = draw_owl(cv, 318, 368, 1.0, lid=0.68)
+        spout = draw_pitcher(cv, 604, 478, 1.0)
+        # wing fingers gripping the pitcher handle side
+        for i in range(3):
+            ell(cv, 540 + i * 4, 494 + i * 20, 22, 15, OWL_DARK, outline=INK, ow=5)
+        # milk stream arcing down onto the heart
+        stream = bez(spout, (spout[0] + 58, spout[1] + 30), (688, 526), (678, 590))
+        line(cv, stream, 12, WHITE)
+        ell(cv, 678, 596, 20, 10, WHITE)
+        for dx, dy in [(-26, -8), (24, -14), (6, -26)]:
+            ell(cv, 678 + dx, 590 + dy, 6, 6, WHITE)
+    elif variant == "B":
+        # owl even bigger / closer, mug lower-right, heart flipped + steeper
+        ell(cv, 310, 824, 250, 26, (120, 74, 44), alpha=0.35)
+        ell(cv, 712, 946, 244, 28, (120, 74, 44), alpha=0.35)
+        draw_mug(cv, 704, 672, 446, heart_tilt=13, heart_flip=-1, drip_side=-1)
+        hand = draw_owl(cv, 300, 340, 1.09, lid=0.74)
+        spout = draw_pitcher(cv, 626, 452, 0.95)
+        for i in range(3):
+            ell(cv, 564 + i * 4, 470 + i * 19, 21, 14, OWL_DARK, outline=INK, ow=5)
+        stream = bez(spout, (spout[0] + 58, spout[1] + 34), (712, 540), (702, 608))
+        line(cv, stream, 12, WHITE)
+        ell(cv, 702, 614, 19, 10, WHITE)
+        for dx, dy in [(-24, -10), (22, -16)]:
+            ell(cv, 702 + dx, 608 + dy, 6, 6, WHITE)
+    elif variant in ("D", "E"):
+        # variant B staging (big owl) + messy crooked heart + chunky ruffles.
+        # D: swollen lobe high-left, runt droops right, banana tip + big drip
+        #    spill over the front-right rim, steep diagonal tilt.
+        # E: mirror gag -- swollen lobe high-right, tip/drip spill left.
+        ell(cv, 310, 824, 250, 26, (120, 74, 44), alpha=0.35)
+        ell(cv, 712, 946, 244, 28, (120, 74, 44), alpha=0.35)
+        if variant == "D":
+            # drip on the opposite side from the banana tip, so the tip
+            # point stays distinct against the coffee and rim
+            draw_mug(cv, 704, 672, 446, heart_tilt=17, heart_flip=1,
+                     drip_side=-1, heart_dx=28, messy=True)
+        else:
+            draw_mug(cv, 704, 672, 446, heart_tilt=-17, heart_flip=-1,
+                     drip_side=1, heart_dx=-28, messy=True)
+        hand = draw_owl(cv, 300, 340, 1.09, lid=0.72, chunky_ruffles=True)
+        # pitcher held a touch higher so the swollen lobe's peak is not
+        # hidden behind it
+        spout = draw_pitcher(cv, 626, 436, 0.95)
+        for i in range(3):
+            ell(cv, 564 + i * 4, 454 + i * 19, 21, 14, OWL_DARK, outline=INK, ow=5)
+        # milk stream lands right in the deep notch of the crooked heart
+        land = (724, 620) if variant == "D" else (688, 620)
+        stream = bez(spout, (spout[0] + 58, spout[1] + 34),
+                     (land[0] - 6, 540), land)
+        line(cv, stream, 12, WHITE)
+        ell(cv, land[0], land[1] + 6, 19, 10, WHITE)
+        for dx, dy in [(-24, -10), (22, -16)]:
+            ell(cv, land[0] + dx, land[1] + dy, 6, 6, WHITE)
+    else:  # C: mug dominant centre-bottom, owl peeking from behind-left
+        ell(cv, 560, 950, 320, 32, (120, 74, 44), alpha=0.35)
+        hand = draw_owl(cv, 268, 388, 0.94, lid=0.62)
+        draw_mug(cv, 588, 618, 530, heart_tilt=-14, heart_flip=1)
+        spout = draw_pitcher(cv, 556, 420, 1.05)
+        for i in range(3):
+            ell(cv, 488 + i * 4, 438 + i * 21, 23, 15, OWL_DARK, outline=INK, ow=5)
+        stream = bez(spout, (spout[0] + 68, spout[1] + 34), (604, 500), (586, 562))
+        line(cv, stream, 12, WHITE)
+        ell(cv, 586, 568, 21, 11, WHITE)
+        for dx, dy in [(-28, -8), (26, -14), (4, -28)]:
+            ell(cv, 586 + dx, 562 + dy, 6, 6, WHITE)
+    return cv
+
+
+def downsample(cv):
+    """Box-downsample SSx to 1024x1024 RGB bytes."""
+    out = bytearray(1024 * 1024 * 3)
+    px = cv.px
+    for y in range(1024):
+        for x in range(1024):
+            r = g = b = 0
+            for dy in range(SS):
+                base = ((y * SS + dy) * W + x * SS) * 3
+                for dx in range(SS):
+                    i = base + dx * 3
+                    r += px[i]
+                    g += px[i + 1]
+                    b += px[i + 2]
+            n = SS * SS
+            o = (y * 1024 + x) * 3
+            out[o] = r // n
+            out[o + 1] = g // n
+            out[o + 2] = b // n
+    return bytes(out)
 
 
 def write_png(path, rgb):
     raw = bytearray()
-    stride = W * 3
-    for y in range(H):
+    stride = 1024 * 3
+    for y in range(1024):
         raw.append(0)
         raw += rgb[y * stride:(y + 1) * stride]
 
@@ -498,24 +672,25 @@ def write_png(path, rgb):
         return c + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
     png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
            + chunk(b"IEND", b""))
-    folder = os.path.dirname(os.path.abspath(path))
-    os.makedirs(folder, exist_ok=True)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     with open(path, "wb") as f:
         f.write(png)
     return len(png)
 
 
 def main(argv):
-    variant = argv[1].upper() if len(argv) > 1 else DEFAULT_VARIANT
-    if variant not in VARIANTS:
-        variant = DEFAULT_VARIANT
-    out = argv[2] if len(argv) > 2 else "/output/entry.png"
-    size = write_png(out, render(variant))
-    print(f"variant {variant} -> {out} ({size} bytes)")
+    out = argv[1] if len(argv) > 1 else "/output/entry.png"
+    variant = (argv[2] if len(argv) > 2 else "D").upper()
+    if variant not in ("A", "B", "C", "D", "E"):
+        variant = "D"
+    size = write_png(out, downsample(render(variant)))
+    print(f"wrote {out} variant={variant} bytes={size}")
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    raise SystemExit(main(sys.argv))
